@@ -1,0 +1,45 @@
+import { VerticalBox, AboutSlint, Palette } from "std-widgets.slint";
+
+export component MainWindow inherits Window {
+    in property <string> headline;
+    in property <string> details;
+    in property <bool> failed;
+
+    title: "Стриж";
+    background: Palette.background;
+
+    VerticalBox {
+        alignment: center;
+        padding: 24px;
+        spacing: 16px;
+
+        Text {
+            text: "Стриж";
+            font-size: 32px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            color: Palette.foreground;
+        }
+        Text {
+            text: "Неофициальный клиент, использует Telegram API";
+            wrap: word-wrap;
+            horizontal-alignment: center;
+            color: Palette.foreground;
+        }
+        Text {
+            text: root.headline;
+            font-size: 20px;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+            color: root.failed ? #d64545 : Palette.foreground;
+        }
+        Text {
+            text: root.details;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+            color: Palette.foreground;
+        }
+        // Required by the Slint Royalty-free License.
+        AboutSlint { }
+    }
+}

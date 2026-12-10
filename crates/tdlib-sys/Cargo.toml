@@ -1,0 +1,9 @@
+[package]
+name = "tdlib-sys"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+links = "tdjson"
+build = "build.rs"
+
+[dependencies]

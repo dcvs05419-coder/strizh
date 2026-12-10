@@ -1,0 +1,82 @@
+name: APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Restore TDLib
+        id: tdlib
+        uses: actions/cache/restore@v4
+        with:
+          path: android/app/src/main/jniLibs/arm64-v8a/libtdjson.so
+          key: tdjson-arm64-${{ hashFiles('scripts/build-tdlib.sh') }}
+
+      - name: Build TDLib (first run only, slow)
+        if: steps.tdlib.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gperf php-cli
+          bash scripts/build-tdlib.sh "$RUNNER_TEMP/tdlib-build"
+
+      - name: Save TDLib
+        if: steps.tdlib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: android/app/src/main/jniLibs/arm64-v8a/libtdjson.so
+          key: tdjson-arm64-${{ hashFiles('scripts/build-tdlib.sh') }}
+
+      - name: Install NDK r30
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          ndk=$("$sdkmanager" --list | grep -oE 'ndk;30\.[0-9]+\.[0-9]+' | sort -Vu | tail -n 1)
+          test -n "$ndk"
+          yes | "$sdkmanager" "$ndk" "platforms;android-36" "build-tools;36.0.0" > /dev/null || true
+          dir="$ANDROID_HOME/ndk/${ndk#ndk;}"
+          test -d "$dir"
+          echo "ANDROID_NDK_HOME=$dir" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$dir" >> "$GITHUB_ENV"
+
+      - name: Install Rust tools
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-linux-android
+          rustup component add clippy rustfmt
+          cargo install cargo-ndk
+
+      - name: Check and build the Rust library
+        env:
+          TDJSON_LIB_DIR: ${{ github.workspace }}/android/app/src/main/jniLibs
+        run: |
+          cargo fmt --all --check
+          cargo test -p tg-core
+          cargo ndk -t arm64-v8a clippy --workspace -- -D warnings
+          cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p app
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.6.0"
+
+      - name: Build APK
+        run: gradle -p android assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strizh-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

@@ -1,0 +1,11 @@
+[package]
+# Not `core`: that name collides with Rust's built-in `core` crate.
+name = "tg-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"

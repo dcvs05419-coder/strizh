@@ -1,0 +1,13 @@
+[package]
+name = "tdlib"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+tdlib-sys.workspace = true
+thiserror.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
