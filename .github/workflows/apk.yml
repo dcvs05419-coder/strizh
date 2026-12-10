@@ -50,6 +50,10 @@ jobs:
           test -d "$dir"
           echo "ANDROID_NDK_HOME=$dir" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$dir" >> "$GITHUB_ENV"
+          # Without it Slint's build script reports "No Android platforms found".
+          jar="$ANDROID_HOME/platforms/android-36/android.jar"
+          test -f "$jar"
+          echo "ANDROID_JAR=$jar" >> "$GITHUB_ENV"
 
       - name: Install Rust tools
         run: |
@@ -62,6 +66,7 @@ jobs:
       - name: Check and build the Rust library
         env:
           TDJSON_LIB_DIR: ${{ github.workspace }}/android/app/src/main/jniLibs
+          CARGO_NDK_PLATFORM: "26"
         run: |
           cargo fmt --all --check
           cargo test -p tg-core
