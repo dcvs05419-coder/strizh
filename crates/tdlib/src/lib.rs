@@ -4,6 +4,10 @@
 
 use serde_json::{Value, json};
 
+mod client;
+
+pub use client::{Client, Parameters};
+
 /// Failure of a synchronous TDLib request.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -17,6 +21,12 @@ pub enum Error {
     Td { code: i64, message: String },
     #[error("unexpected TDLib response, expected {expected}")]
     Unexpected { expected: &'static str },
+    #[error("the TDLib client is closed")]
+    Closed,
+    #[error("the TDLib receiver was already started")]
+    ReceiverTaken,
+    #[error("cannot start the receiver thread: {0}")]
+    Thread(String),
 }
 
 /// Limits TDLib's own log, which would otherwise be written to logcat.

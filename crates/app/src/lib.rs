@@ -1,23 +1,15 @@
 //! Android entry point: logging, start-up and shutdown.
 #![cfg(target_os = "android")]
 
+mod controller;
+mod storage;
+
+use std::time::Duration;
+
 use anyhow::Context;
 use slint::ComponentHandle;
-use tg_core::{Backend, BackendError};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-
-struct Tdlib;
-
-impl Backend for Tdlib {
-    fn version(&self) -> Result<String, BackendError> {
-        tdlib::version().map_err(|e| BackendError(e.to_string()))
-    }
-
-    fn commit_hash(&self) -> Result<String, BackendError> {
-        tdlib::commit_hash().map_err(|e| BackendError(e.to_string()))
-    }
-}
 
 // SAFETY: `android-activity` looks this symbol up by name. It is the only
 // `android_main` in the final library and has the expected signature.
@@ -41,17 +33,50 @@ fn init_logging() {
 }
 
 fn run(app: slint::android::AndroidApp) -> anyhow::Result<()> {
+    let root = app
+        .internal_data_path()
+        .context("the app has no private data directory")?;
     slint::android::init(app).context("cannot initialise the Slint platform")?;
 
     if let Err(error) = tdlib::set_log_verbosity_level(1) {
         tracing::warn!(%error, "cannot limit TDLib logging");
     }
+    let footer = match tdlib::version() {
+        Ok(version) => format!("TDLib {version}"),
+        Err(_) => String::new(),
+    };
 
-    let state = tg_core::start(&Tdlib);
-    tracing::info!(?state, "started");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")?;
+    let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
-    ui::main_window(&state)
-        .context("cannot create the window")?
-        .run()
-        .context("event loop failed")
+    let window = ui::main_window(move |command| {
+        // The controller is gone only during shutdown.
+        let _ = command_tx.send(command);
+    })
+    .context("cannot create the window")?;
+    window.set_footer(footer.into());
+
+    let controller = runtime.spawn(controller::run(
+        storage::Storage::new(root),
+        window.as_weak(),
+        command_rx,
+        shutdown_rx,
+    ));
+
+    let result = window.run();
+
+    // Ask TDLib to close and give it a few seconds to finish writing.
+    let _ = shutdown_tx.send(());
+    if runtime
+        .block_on(tokio::time::timeout(Duration::from_secs(5), controller))
+        .is_err()
+    {
+        tracing::warn!("TDLib did not close in time");
+    }
+    result.context("event loop failed")
 }

@@ -1,9 +1,22 @@
-import { VerticalBox, AboutSlint, Palette } from "std-widgets.slint";
+import { VerticalBox, LineEdit, Button, Switch, AboutSlint, Palette } from "std-widgets.slint";
 
+// step: 0 starting, 1 API keys, 2 phone, 3 code, 4 password, 5 message,
+// 6 signed in, 7 signing out
 export component MainWindow inherits Window {
-    in property <string> headline;
-    in property <string> details;
-    in property <bool> failed;
+    in property <int> step;
+    in property <string> error;
+    in property <bool> busy;
+    in property <string> phone;
+    in property <string> hint;
+    in property <string> message;
+    in property <string> footer;
+
+    callback submit-credentials(string, string, bool);
+    callback submit-phone(string);
+    callback submit-code(string);
+    callback submit-password(string);
+    callback reset-credentials();
+    callback log-out();
 
     title: "Стриж";
     background: Palette.background;
@@ -11,7 +24,7 @@ export component MainWindow inherits Window {
     VerticalBox {
         alignment: center;
         padding: 24px;
-        spacing: 16px;
+        spacing: 14px;
 
         Text {
             text: "Стриж";
@@ -20,26 +33,148 @@ export component MainWindow inherits Window {
             horizontal-alignment: center;
             color: Palette.foreground;
         }
-        Text {
-            text: "Неофициальный клиент, использует Telegram API";
-            wrap: word-wrap;
+
+        if root.step == 0 || root.step == 7: Text {
+            text: root.step == 7 ? "Завершение…" : "Запуск…";
             horizontal-alignment: center;
             color: Palette.foreground;
         }
-        Text {
-            text: root.headline;
-            font-size: 20px;
+
+        if root.step == 1: VerticalBox {
+            spacing: 10px;
+            Text {
+                text: "Введите ключи с my.telegram.org. Они хранятся только на этом телефоне.";
+                wrap: word-wrap;
+                color: Palette.foreground;
+            }
+            id-edit := LineEdit {
+                placeholder-text: "api_id";
+                enabled: !root.busy;
+            }
+            hash-edit := LineEdit {
+                placeholder-text: "api_hash";
+                input-type: password;
+                enabled: !root.busy;
+            }
+            test-switch := Switch {
+                text: "Тестовый сервер Telegram";
+                enabled: !root.busy;
+            }
+            Button {
+                text: "Продолжить";
+                primary: true;
+                enabled: !root.busy;
+                clicked => {
+                    root.submit-credentials(id-edit.text, hash-edit.text, test-switch.checked);
+                }
+            }
+        }
+
+        if root.step == 2: VerticalBox {
+            spacing: 10px;
+            Text {
+                text: "Номер телефона в международном формате";
+                wrap: word-wrap;
+                color: Palette.foreground;
+            }
+            phone-edit := LineEdit {
+                placeholder-text: "+79991234567";
+                enabled: !root.busy;
+            }
+            Button {
+                text: "Получить код";
+                primary: true;
+                enabled: !root.busy;
+                clicked => { root.submit-phone(phone-edit.text); }
+            }
+            Button {
+                text: "Сменить api_id и api_hash";
+                enabled: !root.busy;
+                clicked => { root.reset-credentials(); }
+            }
+        }
+
+        if root.step == 3: VerticalBox {
+            spacing: 10px;
+            Text {
+                text: "Код отправлен на " + root.phone + ". Он придёт в приложение Telegram или по SMS.";
+                wrap: word-wrap;
+                color: Palette.foreground;
+            }
+            code-edit := LineEdit {
+                placeholder-text: "Код";
+                enabled: !root.busy;
+            }
+            Button {
+                text: "Войти";
+                primary: true;
+                enabled: !root.busy;
+                clicked => { root.submit-code(code-edit.text); }
+            }
+        }
+
+        if root.step == 4: VerticalBox {
+            spacing: 10px;
+            Text {
+                text: "Включена двухэтапная проверка. Введите пароль."
+                    + (root.hint != "" ? " Подсказка: " + root.hint : "");
+                wrap: word-wrap;
+                color: Palette.foreground;
+            }
+            password-edit := LineEdit {
+                placeholder-text: "Пароль";
+                input-type: password;
+                enabled: !root.busy;
+            }
+            Button {
+                text: "Войти";
+                primary: true;
+                enabled: !root.busy;
+                clicked => { root.submit-password(password-edit.text); }
+            }
+        }
+
+        if root.step == 5: Text {
+            text: root.message;
+            wrap: word-wrap;
+            color: Palette.foreground;
+        }
+
+        if root.step == 6: VerticalBox {
+            spacing: 10px;
+            Text {
+                text: "Вход выполнен. Список чатов появится на следующем этапе.";
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                color: Palette.foreground;
+            }
+            Button {
+                text: "Выйти из аккаунта";
+                enabled: !root.busy;
+                clicked => { root.log-out(); }
+            }
+            // Required by the Slint Royalty-free License.
+            AboutSlint { }
+        }
+
+        if root.error != "": Text {
+            text: root.error;
             wrap: word-wrap;
             horizontal-alignment: center;
-            color: root.failed ? #d64545 : Palette.foreground;
+            color: #d64545;
         }
-        Text {
-            text: root.details;
-            wrap: word-wrap;
+
+        if root.busy && root.step != 0 && root.step != 7: Text {
+            text: "Подождите…";
             horizontal-alignment: center;
             color: Palette.foreground;
         }
-        // Required by the Slint Royalty-free License.
-        AboutSlint { }
+
+        Text {
+            text: root.footer;
+            font-size: 12px;
+            horizontal-alignment: center;
+            color: Palette.foreground;
+        }
     }
 }

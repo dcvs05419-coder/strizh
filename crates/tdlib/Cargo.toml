@@ -8,6 +8,8 @@ publish.workspace = true
 serde_json.workspace = true
 tdlib-sys.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"
