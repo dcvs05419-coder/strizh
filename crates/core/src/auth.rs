@@ -169,6 +169,10 @@ pub enum Command {
     ResetCredentials,
     /// The wait after `FLOOD_WAIT` is over.
     CooldownElapsed,
+    /// Chat list: show the tab with this index.
+    SelectTab(usize),
+    /// Chat list: try loading the selected list again.
+    RetryChats,
 }
 
 impl fmt::Debug for Command {
@@ -181,6 +185,8 @@ impl fmt::Debug for Command {
             Self::LogOut => "LogOut",
             Self::ResetCredentials => "ResetCredentials",
             Self::CooldownElapsed => "CooldownElapsed",
+            Self::SelectTab(_) => "SelectTab",
+            Self::RetryChats => "RetryChats",
         })
     }
 }
@@ -281,6 +287,8 @@ impl Auth {
     /// The user did something.
     pub fn on_command(&mut self, command: Command) -> Vec<Effect> {
         match command {
+            // Handled by the chat list, not by the login flow.
+            Command::SelectTab(_) | Command::RetryChats => Vec::new(),
             Command::CooldownElapsed => {
                 self.cooldown = false;
                 self.error = None;

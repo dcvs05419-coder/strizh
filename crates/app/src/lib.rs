@@ -32,6 +32,18 @@ fn init_logging() {
     }
 }
 
+/// Seconds east of UTC. Android has no `/etc/localtime` for the standard
+/// library, so the system `date` tool is asked; on any failure UTC is used.
+fn local_utc_offset() -> i32 {
+    std::process::Command::new("date")
+        .arg("+%z")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|text| tg_core::parse_utc_offset(&text))
+        .unwrap_or(0)
+}
+
 fn run(app: slint::android::AndroidApp) -> anyhow::Result<()> {
     let root = app
         .internal_data_path()
@@ -66,6 +78,7 @@ fn run(app: slint::android::AndroidApp) -> anyhow::Result<()> {
         window.as_weak(),
         command_rx,
         shutdown_rx,
+        local_utc_offset(),
     ));
 
     let result = window.run();

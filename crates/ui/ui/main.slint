@@ -1,5 +1,22 @@
 import { VerticalBox, LineEdit, Button, Switch, AboutSlint, Palette } from "std-widgets.slint";
 
+export struct ChatItem {
+    title: string,
+    preview: string,
+    time: string,
+    unread: int,
+    pinned: bool,
+    muted: bool,
+    initials: string,
+    has-avatar: bool,
+    avatar: image,
+}
+
+export struct TabItem {
+    name: string,
+    selected: bool,
+}
+
 // step: 0 starting, 1 API keys, 2 phone, 3 code, 4 password, 5 message,
 // 6 signed in, 7 signing out
 export component MainWindow inherits Window {
@@ -10,6 +27,14 @@ export component MainWindow inherits Window {
     in property <string> hint;
     in property <string> message;
     in property <string> footer;
+    in property <[ChatItem]> chats;
+    in property <[TabItem]> tabs;
+    // "loading", "empty" or "" (the list has rows or failed)
+    in property <string> list-status;
+    in property <string> list-error;
+    // Banner text, empty when connected.
+    in property <string> offline;
+    property <bool> menu-open: false;
 
     callback submit-credentials(string, string, bool);
     callback submit-phone(string);
@@ -17,11 +42,13 @@ export component MainWindow inherits Window {
     callback submit-password(string);
     callback reset-credentials();
     callback log-out();
+    callback select-tab(int);
+    callback retry-chats();
 
     title: "Стриж";
     background: Palette.background;
 
-    VerticalBox {
+    if root.step != 6: VerticalBox {
         alignment: center;
         padding: 24px;
         spacing: 14px;
@@ -140,23 +167,6 @@ export component MainWindow inherits Window {
             color: Palette.foreground;
         }
 
-        if root.step == 6: VerticalBox {
-            spacing: 10px;
-            Text {
-                text: "Вход выполнен. Список чатов появится на следующем этапе.";
-                wrap: word-wrap;
-                horizontal-alignment: center;
-                color: Palette.foreground;
-            }
-            Button {
-                text: "Выйти из аккаунта";
-                enabled: !root.busy;
-                clicked => { root.log-out(); }
-            }
-            // Required by the Slint Royalty-free License.
-            AboutSlint { }
-        }
-
         if root.error != "": Text {
             text: root.error;
             wrap: word-wrap;
@@ -175,6 +185,210 @@ export component MainWindow inherits Window {
             font-size: 12px;
             horizontal-alignment: center;
             color: Palette.foreground;
+        }
+    }
+
+    if root.step == 6: VerticalLayout {
+        spacing: 0px;
+
+        Rectangle {
+            height: 52px;
+            background: Palette.alternate-background;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 8px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 8px;
+                Text {
+                    text: "Стриж";
+                    font-size: 20px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    color: Palette.foreground;
+                }
+                Button {
+                    text: root.menu-open ? "Закрыть" : "Меню";
+                    clicked => { root.menu-open = !root.menu-open; }
+                }
+            }
+        }
+
+        if root.offline != "": Rectangle {
+            height: 28px;
+            background: #b26a00;
+            Text {
+                text: root.offline;
+                color: #ffffff;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.menu-open: VerticalBox {
+            alignment: start;
+            spacing: 12px;
+            Button {
+                text: "Выйти из аккаунта";
+                enabled: !root.busy;
+                clicked => { root.log-out(); }
+            }
+            if root.error != "": Text {
+                text: root.error;
+                wrap: word-wrap;
+                color: #d64545;
+            }
+            // Required by the Slint Royalty-free License.
+            AboutSlint { }
+            Text {
+                text: root.footer;
+                font-size: 12px;
+                horizontal-alignment: center;
+                color: Palette.foreground;
+            }
+        }
+
+        if !root.menu-open: Flickable {
+            height: 44px;
+            viewport-width: tabs-row.preferred-width;
+            tabs-row := HorizontalLayout {
+                padding: 6px;
+                spacing: 6px;
+                for tab[index] in root.tabs: Rectangle {
+                    background: tab.selected ? Palette.accent-background : Palette.alternate-background;
+                    border-radius: 16px;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        Text {
+                            text: tab.name;
+                            vertical-alignment: center;
+                            color: tab.selected ? Palette.accent-foreground : Palette.foreground;
+                        }
+                    }
+                    TouchArea {
+                        clicked => { root.select-tab(index); }
+                    }
+                }
+            }
+        }
+
+        if !root.menu-open && root.list-status == "loading": Text {
+            text: "Загружаем чаты…";
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            vertical-stretch: 1;
+            color: Palette.foreground;
+        }
+
+        if !root.menu-open && root.list-status == "empty": Text {
+            text: "Чатов пока нет";
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            vertical-stretch: 1;
+            color: Palette.foreground;
+        }
+
+        if !root.menu-open && root.list-error != "": VerticalBox {
+            spacing: 8px;
+            Text {
+                text: root.list-error;
+                wrap: word-wrap;
+                color: #d64545;
+            }
+            Button {
+                text: "Повторить";
+                clicked => { root.retry-chats(); }
+            }
+        }
+
+        if !root.menu-open: ListView {
+            vertical-stretch: 1;
+            for chat in root.chats: Rectangle {
+                height: 68px;
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 12px;
+
+                    Rectangle {
+                        width: 48px;
+                        height: 48px;
+                        border-radius: 24px;
+                        background: #5b7db1;
+                        clip: true;
+                        if !chat.has-avatar: Text {
+                            text: chat.initials;
+                            color: #ffffff;
+                            font-size: 18px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if chat.has-avatar: Image {
+                            source: chat.avatar;
+                            width: parent.width;
+                            height: parent.height;
+                            image-fit: cover;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: chat.title;
+                                font-weight: 600;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                color: Palette.foreground;
+                            }
+                            Text {
+                                text: chat.time;
+                                font-size: 12px;
+                                color: Palette.foreground;
+                                opacity: 0.6;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            if chat.pinned && chat.unread == 0: Text {
+                                text: "закреп.";
+                                font-size: 11px;
+                                color: Palette.foreground;
+                                opacity: 0.5;
+                            }
+                            Text {
+                                text: chat.preview;
+                                font-size: 14px;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                color: Palette.foreground;
+                                opacity: 0.7;
+                            }
+                            if chat.unread > 0: Rectangle {
+                                background: chat.muted ? #8a8a8a : #3a8fd9;
+                                border-radius: 10px;
+                                min-width: 20px;
+                                height: 20px;
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    Text {
+                                        text: "\{chat.unread}";
+                                        color: #ffffff;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

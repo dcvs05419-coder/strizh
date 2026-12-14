@@ -5,7 +5,9 @@ use std::io;
 use std::time::Duration;
 
 use serde_json::Value;
-use tg_core::{Auth, Command, Effect, Request, Screen, TdState};
+use tg_core::{
+    Auth, ChatStore, ChatsView, Command, Effect, ListKey, Request, Screen, Step, TdState,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::storage::Storage;
@@ -15,9 +17,13 @@ enum Done {
     State(Value),
     Failed(i64, String),
     Cooldown,
+    Chats(ListKey, Result<(), String>),
 }
 
 type Window = slint::Weak<ui::MainWindow>;
+
+/// Only the first rows get an avatar download; the list is not scroll-aware yet.
+const AVATARS_PER_VIEW: usize = 60;
 
 /// Runs until the window is closed and TDLib has shut down, or the UI is gone.
 ///
@@ -28,6 +34,7 @@ pub async fn run(
     window: Window,
     mut commands: mpsc::UnboundedReceiver<Command>,
     mut shutdown: oneshot::Receiver<()>,
+    utc_offset: i32,
 ) {
     let mut closing = false;
     loop {
@@ -41,30 +48,52 @@ pub async fn run(
             }
         };
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
+        let mut chats = ChatStore::new();
+        let mut dirty = false;
+        // Updates can come in thousands; the list is redrawn at most this often.
+        let mut tick = tokio::time::interval(Duration::from_millis(150));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         spawn_start(&client, &done_tx);
         render(&window, auth.screen());
 
         let stop = loop {
+            let mut flush = false;
             let effects = tokio::select! {
                 update = updates.recv() => match update {
-                    Some(value) => match TdState::from_json(&value) {
-                        Some(state) => {
-                            tracing::info!(state = ?state, "authorization state");
-                            if state == TdState::Closed {
-                                break closing;
+                    Some(value) => {
+                        dirty |= chats.apply(&value);
+                        match TdState::from_json(&value) {
+                            Some(state) => {
+                                tracing::info!(state = ?state, "authorization state");
+                                if state == TdState::Closed {
+                                    break closing;
+                                }
+                                auth.on_state(state)
                             }
-                            auth.on_state(state)
+                            None => Vec::new(),
                         }
-                        None => Vec::new(),
-                    },
+                    }
                     None => break closing,
                 },
                 command = commands.recv() => match command {
+                    Some(Command::SelectTab(index)) => {
+                        dirty |= chats.select(index);
+                        Vec::new()
+                    }
+                    Some(Command::RetryChats) => {
+                        chats.retry();
+                        dirty = true;
+                        Vec::new()
+                    }
                     Some(command) => {
                         tracing::debug!(command = ?command, "command");
                         auth.on_command(command)
                     }
                     None => break true,
+                },
+                _ = tick.tick(), if dirty => {
+                    flush = true;
+                    Vec::new()
                 },
                 done = done_rx.recv() => match done {
                     Some(Done::State(value)) => match TdState::from_json(&value) {
@@ -76,6 +105,11 @@ pub async fn run(
                         auth.on_failure(code, &message)
                     }
                     Some(Done::Cooldown) => auth.on_command(Command::CooldownElapsed),
+                    Some(Done::Chats(key, result)) => {
+                        chats.finish_load(key, result);
+                        dirty = true;
+                        Vec::new()
+                    }
                     None => break true,
                 },
                 _ = &mut shutdown, if !closing => {
@@ -85,7 +119,21 @@ pub async fn run(
                 }
             };
             apply_effects(effects, &client, &storage, &done_tx);
-            render(&window, auth.screen());
+            let screen = auth.screen();
+            if matches!(screen.step, Step::LoggedIn) {
+                if let Some(key) = chats.next_load() {
+                    spawn_load(&client, key, &done_tx);
+                    dirty = true;
+                }
+                if flush {
+                    dirty = false;
+                    for file_id in chats.take_downloads(AVATARS_PER_VIEW) {
+                        spawn_download(&client, file_id);
+                    }
+                    render_chats(&window, chats.view(now(), utc_offset));
+                }
+            }
+            render(&window, screen);
         };
         if stop {
             return;
@@ -96,6 +144,55 @@ pub async fn run(
 fn render(window: &Window, screen: Screen) {
     // If the window is already gone there is nobody to show it to.
     let _ = window.upgrade_in_event_loop(move |window| ui::apply(&window, &screen));
+}
+
+fn render_chats(window: &Window, view: ChatsView) {
+    // If the window is already gone there is nobody to show it to.
+    let _ = window.upgrade_in_event_loop(move |window| ui::apply_chats(&window, &view));
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+/// Loads a chat list page by page until TDLib says it is complete.
+/// A failure (including FLOOD_WAIT) stops here; the user retries by hand.
+fn spawn_load(client: &tdlib::Client, key: ListKey, done: &mpsc::UnboundedSender<Done>) {
+    let client = client.clone();
+    let done = done.clone();
+    let list = match key {
+        ListKey::Main => tdlib::ChatList::Main,
+        ListKey::Folder(id) => tdlib::ChatList::Folder(id),
+    };
+    tokio::spawn(async move {
+        let result = loop {
+            match client.load_chats(list, 50).await {
+                Ok(true) => {}
+                Ok(false) => break Ok(()),
+                Err(error) => {
+                    let (code, message) = describe(&error);
+                    tracing::warn!(code, "loading chats failed");
+                    break Err(format!(
+                        "Не удалось загрузить чаты ({message}). Попробуй ещё раз позже."
+                    ));
+                }
+            }
+        };
+        let _ = done.send(Done::Chats(key, result));
+    });
+}
+
+fn spawn_download(client: &tdlib::Client, file_id: i32) {
+    let client = client.clone();
+    tokio::spawn(async move {
+        if let Err(error) = client.download_file(file_id).await {
+            tracing::debug!(%error, "avatar download failed");
+        }
+    });
 }
 
 fn failure_screen(text: &str) -> Screen {

@@ -246,4 +246,53 @@ impl Client {
         let reply = self.request(json!({ "@type": "close" })).await?;
         expect_ok(&reply)
     }
+
+    /// Loads more chats of `list` (`loadChats`); the chats arrive as updates.
+    ///
+    /// `Ok(true)`: there may be more, call again. `Ok(false)`: TDLib answered
+    /// 404, which means that every chat of the list has been loaded.
+    pub async fn load_chats(&self, list: ChatList, limit: i32) -> Result<bool, Error> {
+        match self
+            .request(json!({
+                "@type": "loadChats",
+                "chat_list": list.to_json(),
+                "limit": limit,
+            }))
+            .await
+        {
+            Ok(reply) => expect_ok(&reply).map(|()| true),
+            Err(Error::Td { code: 404, .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Starts a background download; completion arrives as `updateFile`.
+    pub async fn download_file(&self, file_id: i32) -> Result<(), Error> {
+        self.request(json!({
+            "@type": "downloadFile",
+            "file_id": file_id,
+            "priority": 1,
+            "offset": 0,
+            "limit": 0,
+            "synchronous": false,
+        }))
+        .await
+        .map(|_| ())
+    }
+}
+
+/// A chat list for `loadChats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatList {
+    Main,
+    Folder(i32),
+}
+
+impl ChatList {
+    fn to_json(self) -> Value {
+        match self {
+            Self::Main => json!({ "@type": "chatListMain" }),
+            Self::Folder(id) => json!({ "@type": "chatListFolder", "chat_folder_id": id }),
+        }
+    }
 }

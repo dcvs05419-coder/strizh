@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 mod client;
 
-pub use client::{Client, Parameters};
+pub use client::{ChatList, Client, Parameters};
 
 /// Failure of a synchronous TDLib request.
 #[derive(Debug, thiserror::Error)]
