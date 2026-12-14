@@ -202,10 +202,10 @@ impl ChatStore {
         self.main_position = usize::try_from(position)
             .unwrap_or(0)
             .min(self.folders.len());
-        if let ListKey::Folder(id) = self.selected {
-            if !self.folders.iter().any(|(known, _)| *known == id) {
-                self.selected = ListKey::Main;
-            }
+        if let ListKey::Folder(id) = self.selected
+            && !self.folders.iter().any(|(known, _)| *known == id)
+        {
+            self.selected = ListKey::Main;
         }
         true
     }
