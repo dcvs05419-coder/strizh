@@ -1,4 +1,4 @@
-import { VerticalBox, LineEdit, Button, Switch, AboutSlint, Palette } from "std-widgets.slint";
+import { VerticalBox, LineEdit, Button, Switch, AboutSlint, ListView, Palette } from "std-widgets.slint";
 
 export struct ChatItem {
     title: string,
@@ -252,7 +252,7 @@ export component MainWindow inherits Window {
 
         if !root.menu-open: Flickable {
             height: 44px;
-            viewport-width: tabs-row.preferred-width;
+            content-width: tabs-row.preferred-width;
             tabs-row := HorizontalLayout {
                 padding: 6px;
                 spacing: 6px;
