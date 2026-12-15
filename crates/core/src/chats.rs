@@ -995,8 +995,8 @@ mod tests {
         assert!(!store.finish_search(1, vec![1], false), "stale answer");
         assert!(store.finish_search(2, vec![1, 3, 99], false));
         let view = store.view(NOW, 0);
-        let titles: Vec<_> = view.rows.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, ["Alpha", "Канал"], "unknown ids are skipped");
+        let found: Vec<_> = view.rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(found, ["Alpha", "Канал"], "unknown ids are skipped");
         assert_eq!(store.kind_of(3), Some(ChatKind::Channel));
 
         store.set_query("zzz", 3);

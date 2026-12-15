@@ -346,7 +346,19 @@ impl Auth {
     pub fn on_command(&mut self, command: Command) -> Vec<Effect> {
         match command {
             // Handled by the chat list, not by the login flow.
-            command if command.is_app_level() => Vec::new(),
+            Command::SelectTab(_)
+            | Command::RetryChats
+            | Command::OpenRow(_)
+            | Command::CloseChat
+            | Command::LoadOlder
+            | Command::SendMessage(_)
+            | Command::Search(_)
+            | Command::RefreshProxies
+            | Command::AddProxy { .. }
+            | Command::AddProxyLink(_)
+            | Command::EnableProxy(_)
+            | Command::DisableProxy
+            | Command::RemoveProxy(_) => Vec::new(),
             Command::CooldownElapsed => {
                 self.cooldown = false;
                 self.error = None;
