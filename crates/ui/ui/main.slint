@@ -1,4 +1,4 @@
-import { VerticalBox, LineEdit, Button, Switch, AboutSlint, ListView, Palette } from "std-widgets.slint";
+import { VerticalBox, LineEdit, Button, Switch, AboutSlint, ListView, ScrollView, Palette } from "std-widgets.slint";
 
 export struct ChatItem {
     title: string,
@@ -15,6 +15,130 @@ export struct ChatItem {
 export struct TabItem {
     name: string,
     selected: bool,
+}
+
+export struct MessageItem {
+    sender: string,
+    text: string,
+    time: string,
+    outgoing: bool,
+    status: string,
+    failed: bool,
+    // Length of the longest line, to size the bubble.
+    chars: int,
+}
+
+export struct ProxyItem {
+    id: int,
+    title: string,
+    kind: string,
+    enabled: bool,
+}
+
+// The conversation: a scrollable column of bubbles.
+// scroll-mode (set by Rust before every update): 0 keep, 1 go to the bottom,
+// 2 keep the visible messages in place after older ones were added on top.
+component MessageList inherits Flickable {
+    in property <[MessageItem]> items;
+    in property <bool> can-load;
+    in property <bool> loading;
+    in-out property <int> scroll-mode;
+    in-out property <bool> at-bottom: true;
+    callback load-older();
+    property <length> last-height: 0px;
+
+    viewport-height: col.preferred-height;
+    viewport-width: root.width;
+
+    flicked => {
+        root.at-bottom = root.viewport-y <= -max(0px, root.viewport-height - root.height) + 40px;
+    }
+
+    changed viewport-height => {
+        if (root.scroll-mode == 1) {
+            root.viewport-y = -max(0px, root.viewport-height - root.height);
+        } else if (root.scroll-mode == 2) {
+            root.viewport-y = min(0px, root.viewport-y - (root.viewport-height - root.last-height));
+        }
+        root.last-height = root.viewport-height;
+        root.at-bottom = root.viewport-y <= -max(0px, root.viewport-height - root.height) + 40px;
+    }
+
+    col := VerticalLayout {
+        width: root.width;
+        alignment: start;
+        padding-top: 6px;
+        padding-bottom: 6px;
+
+        if root.can-load: Rectangle {
+            height: 44px;
+            Button {
+                text: root.loading ? "Загрузка…" : "Загрузить ранее";
+                enabled: !root.loading;
+                x: (parent.width - self.width) / 2;
+                clicked => { root.load-older(); }
+            }
+        }
+
+        for m in root.items: HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            padding-top: 3px;
+            padding-bottom: 3px;
+            if m.outgoing: Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                background: m.outgoing ? #2b6cb0 : Palette.alternate-background;
+                border-radius: 12px;
+                width: min(root.width * 0.8, max(96px, m.chars * 9px + 28px));
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 2px;
+                    if m.sender != "": Text {
+                        text: m.sender;
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: #3a8fd9;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: m.text;
+                        wrap: word-wrap;
+                        color: m.outgoing ? #ffffff : Palette.foreground;
+                    }
+                    Text {
+                        text: m.time + (m.status != "" ? "  " + m.status : "");
+                        font-size: 11px;
+                        horizontal-alignment: right;
+                        color: m.failed ? #ff8080 : (m.outgoing ? #dbe8f7 : Palette.foreground);
+                        opacity: m.failed || m.outgoing ? 1 : 0.6;
+                    }
+                }
+            }
+            if !m.outgoing: Rectangle { horizontal-stretch: 1; }
+        }
+    }
+}
+
+// The input line. Whoever handles `send` bumps clear-tick when the text was
+// accepted, so a rejected text stays in the field.
+component MessageInput inherits HorizontalLayout {
+    in property <int> clear-tick;
+    callback send(string);
+    padding: 8px;
+    spacing: 8px;
+
+    changed clear-tick => { input.text = ""; }
+
+    input := LineEdit {
+        horizontal-stretch: 1;
+        placeholder-text: "Сообщение";
+        accepted(text) => { root.send(text); }
+    }
+    Button {
+        text: "Отправить";
+        primary: true;
+        clicked => { root.send(input.text); }
+    }
 }
 
 // step: 0 starting, 1 API keys, 2 phone, 3 code, 4 password, 5 message,
@@ -35,6 +159,24 @@ export component MainWindow inherits Window {
     // Banner text, empty when connected.
     in property <string> offline;
     property <bool> menu-open: false;
+    // The rows are search results.
+    in property <bool> searching;
+    // Open conversation.
+    in property <bool> chat-open;
+    in property <string> chat-title;
+    in property <[MessageItem]> messages;
+    in property <bool> can-load-older;
+    in property <bool> chat-loading;
+    in property <string> chat-error;
+    in property <bool> can-send;
+    in-out property <int> scroll-mode;
+    in-out property <int> send-ok;
+    in-out property <bool> at-bottom: true;
+    // Proxy screen.
+    in-out property <bool> proxy-open: false;
+    in property <[ProxyItem]> proxies;
+    in property <string> proxy-error;
+    in property <bool> proxy-busy;
 
     callback submit-credentials(string, string, bool);
     callback submit-phone(string);
@@ -44,6 +186,17 @@ export component MainWindow inherits Window {
     callback log-out();
     callback select-tab(int);
     callback retry-chats();
+    callback open-chat(int);
+    callback close-chat();
+    callback load-older();
+    callback send-message(string);
+    callback search-changed(string);
+    callback proxy-refresh();
+    callback add-proxy(string, string, string, string, string);
+    callback add-proxy-link(string);
+    callback enable-proxy(int);
+    callback disable-proxy();
+    callback remove-proxy(int);
 
     title: "Стриж";
     background: Palette.background;
@@ -113,6 +266,13 @@ export component MainWindow inherits Window {
                 primary: true;
                 enabled: !root.busy;
                 clicked => { root.submit-phone(phone-edit.text); }
+            }
+            Button {
+                text: "Прокси (если Telegram не подключается)";
+                clicked => {
+                    root.proxy-open = true;
+                    root.proxy-refresh();
+                }
             }
             Button {
                 text: "Сменить api_id и api_hash";
@@ -231,6 +391,14 @@ export component MainWindow inherits Window {
             alignment: start;
             spacing: 12px;
             Button {
+                text: "Прокси";
+                clicked => {
+                    root.menu-open = false;
+                    root.proxy-open = true;
+                    root.proxy-refresh();
+                }
+            }
+            Button {
                 text: "Выйти из аккаунта";
                 enabled: !root.busy;
                 clicked => { root.log-out(); }
@@ -250,7 +418,12 @@ export component MainWindow inherits Window {
             }
         }
 
-        if !root.menu-open: Flickable {
+        if !root.menu-open: LineEdit {
+            placeholder-text: "Поиск чатов, контактов и каналов";
+            edited(text) => { root.search-changed(text); }
+        }
+
+        if !root.menu-open && root.tabs.length > 0: Flickable {
             height: 44px;
             content-width: tabs-row.preferred-width;
             tabs-row := HorizontalLayout {
@@ -276,7 +449,7 @@ export component MainWindow inherits Window {
         }
 
         if !root.menu-open && root.list-status == "loading": Text {
-            text: "Загружаем чаты…";
+            text: root.searching ? "Ищем…" : "Загружаем чаты…";
             horizontal-alignment: center;
             vertical-alignment: center;
             vertical-stretch: 1;
@@ -284,7 +457,7 @@ export component MainWindow inherits Window {
         }
 
         if !root.menu-open && root.list-status == "empty": Text {
-            text: "Чатов пока нет";
+            text: root.searching ? "Ничего не найдено" : "Чатов пока нет";
             horizontal-alignment: center;
             vertical-alignment: center;
             vertical-stretch: 1;
@@ -306,7 +479,7 @@ export component MainWindow inherits Window {
 
         if !root.menu-open: ListView {
             vertical-stretch: 1;
-            for chat in root.chats: Rectangle {
+            for chat[index] in root.chats: Rectangle {
                 height: 68px;
                 HorizontalLayout {
                     padding: 10px;
@@ -383,6 +556,219 @@ export component MainWindow inherits Window {
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+                TouchArea {
+                    clicked => { root.open-chat(index); }
+                }
+            }
+        }
+    }
+
+    // Open conversation, over the chat list.
+    if root.step == 6 && root.chat-open: Rectangle {
+        background: Palette.background;
+        TouchArea { }
+        VerticalLayout {
+            spacing: 0px;
+            Rectangle {
+                height: 52px;
+                background: Palette.alternate-background;
+                HorizontalLayout {
+                    padding: 6px;
+                    spacing: 8px;
+                    Button {
+                        text: "Назад";
+                        clicked => { root.close-chat(); }
+                    }
+                    Text {
+                        text: root.chat-title;
+                        font-size: 18px;
+                        font-weight: 700;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        color: Palette.foreground;
+                    }
+                }
+            }
+            if root.offline != "": Rectangle {
+                height: 28px;
+                background: #b26a00;
+                Text {
+                    text: root.offline;
+                    color: #ffffff;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            MessageList {
+                vertical-stretch: 1;
+                items: root.messages;
+                can-load: root.can-load-older;
+                loading: root.chat-loading;
+                scroll-mode <=> root.scroll-mode;
+                at-bottom <=> root.at-bottom;
+                load-older => { root.load-older(); }
+            }
+            if root.chat-error != "": Text {
+                text: root.chat-error;
+                wrap: word-wrap;
+                color: #d64545;
+                horizontal-alignment: center;
+            }
+            if root.can-send: MessageInput {
+                clear-tick: root.send-ok;
+                send(text) => { root.send-message(text); }
+            }
+            if !root.can-send: Text {
+                text: "В канал писать нельзя: здесь только чтение.";
+                font-size: 13px;
+                horizontal-alignment: center;
+                color: Palette.foreground;
+                opacity: 0.6;
+            }
+        }
+    }
+
+    // Proxy settings, over everything.
+    if root.proxy-open: Rectangle {
+        background: Palette.background;
+        TouchArea { }
+        VerticalLayout {
+            Rectangle {
+                height: 52px;
+                background: Palette.alternate-background;
+                HorizontalLayout {
+                    padding: 6px;
+                    spacing: 8px;
+                    Button {
+                        text: "Назад";
+                        clicked => { root.proxy-open = false; }
+                    }
+                    Text {
+                        text: "Прокси";
+                        font-size: 18px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        color: Palette.foreground;
+                    }
+                }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    alignment: start;
+
+                    Text {
+                        text: "Если Telegram не подключается, добавьте прокси. Обычно это ссылка вида tg://proxy?… или https://t.me/proxy?… (также socks).";
+                        wrap: word-wrap;
+                        color: Palette.foreground;
+                    }
+                    link-edit := LineEdit {
+                        placeholder-text: "Ссылка на прокси";
+                        enabled: !root.proxy-busy;
+                    }
+                    Button {
+                        text: "Добавить по ссылке";
+                        primary: true;
+                        enabled: !root.proxy-busy;
+                        clicked => { root.add-proxy-link(link-edit.text); }
+                    }
+
+                    Text {
+                        text: "Или вручную. Пустой секрет — SOCKS5 (логин и пароль необязательны), секрет в hex — MTProto.";
+                        wrap: word-wrap;
+                        color: Palette.foreground;
+                    }
+                    server-edit := LineEdit {
+                        placeholder-text: "Сервер";
+                        enabled: !root.proxy-busy;
+                    }
+                    port-edit := LineEdit {
+                        placeholder-text: "Порт";
+                        input-type: number;
+                        enabled: !root.proxy-busy;
+                    }
+                    secret-edit := LineEdit {
+                        placeholder-text: "Секрет (MTProto, hex)";
+                        enabled: !root.proxy-busy;
+                    }
+                    login-edit := LineEdit {
+                        placeholder-text: "Логин (SOCKS5)";
+                        enabled: !root.proxy-busy;
+                    }
+                    pass-edit := LineEdit {
+                        placeholder-text: "Пароль (SOCKS5)";
+                        input-type: password;
+                        enabled: !root.proxy-busy;
+                    }
+                    Button {
+                        text: "Добавить";
+                        primary: true;
+                        enabled: !root.proxy-busy;
+                        clicked => {
+                            root.add-proxy(server-edit.text, port-edit.text, secret-edit.text, login-edit.text, pass-edit.text);
+                        }
+                    }
+
+                    if root.proxy-error != "": Text {
+                        text: root.proxy-error;
+                        wrap: word-wrap;
+                        color: #d64545;
+                    }
+                    if root.proxy-busy: Text {
+                        text: "Подождите…";
+                        color: Palette.foreground;
+                    }
+
+                    Text {
+                        text: root.proxies.length == 0 ? "Сохранённых прокси нет." : "Сохранённые прокси:";
+                        font-weight: 700;
+                        color: Palette.foreground;
+                    }
+                    for proxy in root.proxies: Rectangle {
+                        background: Palette.alternate-background;
+                        border-radius: 10px;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+                            Text {
+                                text: proxy.title;
+                                font-weight: 600;
+                                overflow: elide;
+                                color: Palette.foreground;
+                            }
+                            Text {
+                                text: proxy.kind + (proxy.enabled ? " · используется" : "");
+                                font-size: 13px;
+                                color: Palette.foreground;
+                                opacity: 0.7;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Button {
+                                    text: proxy.enabled ? "Выключить" : "Включить";
+                                    enabled: !root.proxy-busy;
+                                    clicked => {
+                                        if (proxy.enabled) {
+                                            root.disable-proxy();
+                                        } else {
+                                            root.enable-proxy(proxy.id);
+                                        }
+                                    }
+                                }
+                                Button {
+                                    text: "Удалить";
+                                    enabled: !root.proxy-busy;
+                                    clicked => { root.remove-proxy(proxy.id); }
                                 }
                             }
                         }

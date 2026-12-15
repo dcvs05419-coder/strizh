@@ -2,11 +2,14 @@
 //! UI thread never waits for the network.
 
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
 use tg_core::{
-    Auth, ChatStore, ChatsView, Command, Effect, ListKey, Request, Screen, Step, TdState,
+    Auth, ChatStore, ChatsView, Command, Effect, ListKey, MessageStore, MessagesView, ProxyRow,
+    ProxySpec, Request, Screen, Step, TdState, prepare_text, proxy_rows,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -18,6 +21,230 @@ enum Done {
     Failed(i64, String),
     Cooldown,
     Chats(ListKey, Result<(), String>),
+    History(i64, Result<(Vec<Value>, bool), String>),
+    SendFailed(String),
+    Search { seq: u64, ids: Vec<i64>, more: bool },
+    Proxies(Result<Vec<ProxyRow>, String>),
+}
+
+/// Waits after the last keystroke before asking the server.
+const SEARCH_DELAY: Duration = Duration::from_millis(350);
+/// Public search needs a few letters to give anything useful.
+const PUBLIC_SEARCH_MIN_CHARS: usize = 3;
+
+/// Everything about the signed-in session that the UI shows.
+struct Session {
+    client: tdlib::Client,
+    done: mpsc::UnboundedSender<Done>,
+    window: Window,
+    chats: ChatStore,
+    messages: MessageStore,
+    /// Chat ids of the rows on screen, to resolve a tap.
+    rows: Vec<i64>,
+    search_latest: Arc<AtomicU64>,
+    dirty: bool,
+    messages_dirty: bool,
+}
+
+impl Session {
+    fn update(&mut self, update: &Value) {
+        let changed = self.chats.apply(update);
+        self.dirty |= changed;
+        self.messages_dirty |=
+            self.messages.apply(update) || (changed && self.messages.chat_id().is_some());
+    }
+
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::SelectTab(index) => self.dirty |= self.chats.select(index),
+            Command::RetryChats => {
+                self.chats.retry();
+                self.dirty = true;
+            }
+            Command::OpenRow(index) => {
+                if let Some(&chat_id) = self.rows.get(index) {
+                    self.open_chat(chat_id);
+                }
+            }
+            Command::CloseChat => self.close_chat(),
+            Command::LoadOlder => self.load_history(),
+            Command::SendMessage(text) => self.send(&text),
+            Command::Search(query) => {
+                let seq = self.search_latest.fetch_add(1, Ordering::SeqCst) + 1;
+                self.chats.set_query(&query, seq);
+                self.dirty = true;
+                if !query.trim().is_empty() {
+                    spawn_search(
+                        &self.client,
+                        query.trim().to_owned(),
+                        seq,
+                        &self.search_latest,
+                        &self.done,
+                    );
+                }
+            }
+            Command::RefreshProxies => self.proxy(ProxyAction::Refresh),
+            Command::AddProxy {
+                server,
+                port,
+                secret,
+                login,
+                password,
+            } => match ProxySpec::from_form(&server, &port, &secret, &login, &password) {
+                Ok(spec) => self.proxy(ProxyAction::Add(spec.to_json())),
+                Err(message) => {
+                    let _ = self.done.send(Done::Proxies(Err(message)));
+                }
+            },
+            Command::AddProxyLink(link) => {
+                let link = link.trim().to_owned();
+                if link.is_empty() {
+                    let _ = self
+                        .done
+                        .send(Done::Proxies(Err("Вставьте ссылку на прокси.".to_owned())));
+                } else {
+                    self.proxy(ProxyAction::AddLink(link));
+                }
+            }
+            Command::EnableProxy(id) => self.proxy(ProxyAction::Enable(id)),
+            Command::DisableProxy => self.proxy(ProxyAction::Disable),
+            Command::RemoveProxy(id) => self.proxy(ProxyAction::Remove(id)),
+            _ => {}
+        }
+    }
+
+    fn open_chat(&mut self, chat_id: i64) {
+        if self.messages.chat_id().is_some() {
+            return;
+        }
+        self.messages.open(chat_id);
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client.open_chat(chat_id).await {
+                tracing::debug!(%error, "openChat failed");
+            }
+        });
+        self.load_history();
+        self.messages_dirty = true;
+    }
+
+    fn close_chat(&mut self) {
+        let Some(chat_id) = self.messages.chat_id() else {
+            return;
+        };
+        self.messages.close();
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client.close_chat(chat_id).await {
+                tracing::debug!(%error, "closeChat failed");
+            }
+        });
+        let _ = self
+            .window
+            .upgrade_in_event_loop(|window| ui::apply_messages(&window, None));
+    }
+
+    fn load_history(&mut self) {
+        let Some(chat_id) = self.messages.chat_id() else {
+            return;
+        };
+        if let Some(from) = self.messages.begin_load() {
+            spawn_history(&self.client, chat_id, from, &self.done);
+            self.messages_dirty = true;
+        }
+    }
+
+    fn send(&mut self, text: &str) {
+        let Some(chat_id) = self.messages.chat_id() else {
+            return;
+        };
+        match prepare_text(text) {
+            Ok(None) => {}
+            Err(message) => {
+                self.messages.set_error(message);
+                self.messages_dirty = true;
+            }
+            Ok(Some(text)) => {
+                self.messages.clear_error();
+                self.messages_dirty = true;
+                let _ = self
+                    .window
+                    .upgrade_in_event_loop(|window| ui::message_accepted(&window));
+                let client = self.client.clone();
+                let done = self.done.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = client.send_text(chat_id, &text).await {
+                        let (code, _) = describe(&error);
+                        tracing::warn!(code, "sending failed");
+                        let _ = done.send(Done::SendFailed(
+                            "Не удалось отправить сообщение.".to_owned(),
+                        ));
+                    }
+                });
+            }
+        }
+    }
+
+    fn proxy(&mut self, action: ProxyAction) {
+        let _ = self
+            .window
+            .upgrade_in_event_loop(|window| ui::proxy_busy(&window));
+        spawn_proxy(&self.client, action, &self.done);
+    }
+
+    fn finished(&mut self, done: Done) {
+        match done {
+            Done::Chats(key, result) => {
+                self.chats.finish_load(key, result);
+                self.dirty = true;
+            }
+            Done::History(chat_id, result) => {
+                self.messages.finish_load(chat_id, result);
+                self.messages_dirty = true;
+            }
+            Done::SendFailed(message) => {
+                self.messages.set_error(message);
+                self.messages_dirty = true;
+            }
+            Done::Search { seq, ids, more } => {
+                self.dirty |= self.chats.finish_search(seq, ids, more);
+            }
+            Done::Proxies(result) => {
+                let _ = self
+                    .window
+                    .upgrade_in_event_loop(move |window| ui::apply_proxies(&window, &result));
+            }
+            Done::State(_) | Done::Failed(..) | Done::Cooldown => {}
+        }
+    }
+
+    /// Redraws what changed and reports newly seen messages as read.
+    fn flush(&mut self, utc_offset: i32) {
+        let now = now();
+        if self.dirty {
+            self.dirty = false;
+            for file_id in self.chats.take_downloads(AVATARS_PER_VIEW) {
+                spawn_download(&self.client, file_id);
+            }
+            let view = self.chats.view(now, utc_offset);
+            self.rows = view.rows.iter().map(|row| row.id).collect();
+            render_chats(&self.window, view);
+        }
+        if self.messages_dirty {
+            self.messages_dirty = false;
+            if let Some(view) = self.messages.view(&self.chats, now, utc_offset) {
+                render_messages(&self.window, view);
+            }
+            if let Some((chat_id, ids)) = self.messages.take_unviewed() {
+                let client = self.client.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = client.view_messages(chat_id, &ids).await {
+                        tracing::debug!(%error, "viewMessages failed");
+                    }
+                });
+            }
+        }
+    }
 }
 
 type Window = slint::Weak<ui::MainWindow>;
@@ -48,8 +275,17 @@ pub async fn run(
             }
         };
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
-        let mut chats = ChatStore::new();
-        let mut dirty = false;
+        let mut session = Session {
+            client: client.clone(),
+            done: done_tx.clone(),
+            window: window.clone(),
+            chats: ChatStore::new(),
+            messages: MessageStore::new(),
+            rows: Vec::new(),
+            search_latest: Arc::new(AtomicU64::new(0)),
+            dirty: false,
+            messages_dirty: false,
+        };
         // Updates can come in thousands; the list is redrawn at most this often.
         let mut tick = tokio::time::interval(Duration::from_millis(150));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -61,7 +297,7 @@ pub async fn run(
             let effects = tokio::select! {
                 update = updates.recv() => match update {
                     Some(value) => {
-                        dirty |= chats.apply(&value);
+                        session.update(&value);
                         match TdState::from_json(&value) {
                             Some(state) => {
                                 tracing::info!(state = ?state, "authorization state");
@@ -76,13 +312,9 @@ pub async fn run(
                     None => break closing,
                 },
                 command = commands.recv() => match command {
-                    Some(Command::SelectTab(index)) => {
-                        dirty |= chats.select(index);
-                        Vec::new()
-                    }
-                    Some(Command::RetryChats) => {
-                        chats.retry();
-                        dirty = true;
+                    Some(command) if command.is_app_level() => {
+                        tracing::debug!(command = ?command, "command");
+                        session.command(command);
                         Vec::new()
                     }
                     Some(command) => {
@@ -91,7 +323,7 @@ pub async fn run(
                     }
                     None => break true,
                 },
-                _ = tick.tick(), if dirty => {
+                _ = tick.tick(), if session.dirty || session.messages_dirty => {
                     flush = true;
                     Vec::new()
                 },
@@ -105,9 +337,8 @@ pub async fn run(
                         auth.on_failure(code, &message)
                     }
                     Some(Done::Cooldown) => auth.on_command(Command::CooldownElapsed),
-                    Some(Done::Chats(key, result)) => {
-                        chats.finish_load(key, result);
-                        dirty = true;
+                    Some(other) => {
+                        session.finished(other);
                         Vec::new()
                     }
                     None => break true,
@@ -121,16 +352,12 @@ pub async fn run(
             apply_effects(effects, &client, &storage, &done_tx);
             let screen = auth.screen();
             if matches!(screen.step, Step::LoggedIn) {
-                if let Some(key) = chats.next_load() {
+                if let Some(key) = session.chats.next_load() {
                     spawn_load(&client, key, &done_tx);
-                    dirty = true;
+                    session.dirty = true;
                 }
                 if flush {
-                    dirty = false;
-                    for file_id in chats.take_downloads(AVATARS_PER_VIEW) {
-                        spawn_download(&client, file_id);
-                    }
-                    render_chats(&window, chats.view(now(), utc_offset));
+                    session.flush(utc_offset);
                 }
             }
             render(&window, screen);
@@ -149,6 +376,11 @@ fn render(window: &Window, screen: Screen) {
 fn render_chats(window: &Window, view: ChatsView) {
     // If the window is already gone there is nobody to show it to.
     let _ = window.upgrade_in_event_loop(move |window| ui::apply_chats(&window, &view));
+}
+
+fn render_messages(window: &Window, view: MessagesView) {
+    // If the window is already gone there is nobody to show it to.
+    let _ = window.upgrade_in_event_loop(move |window| ui::apply_messages(&window, Some(&view)));
 }
 
 fn now() -> i64 {
@@ -183,6 +415,179 @@ fn spawn_load(client: &tdlib::Client, key: ListKey, done: &mpsc::UnboundedSender
             }
         };
         let _ = done.send(Done::Chats(key, result));
+    });
+}
+
+/// Loads one screenful of history. TDLib may answer with fewer messages than
+/// asked for, so it is asked again until there are enough or nothing is left.
+fn spawn_history(
+    client: &tdlib::Client,
+    chat_id: i64,
+    from: i64,
+    done: &mpsc::UnboundedSender<Done>,
+) {
+    let client = client.clone();
+    let done = done.clone();
+    tokio::spawn(async move {
+        let result = fetch_history(&client, chat_id, from).await;
+        let _ = done.send(Done::History(chat_id, result));
+    });
+}
+
+async fn fetch_history(
+    client: &tdlib::Client,
+    chat_id: i64,
+    from: i64,
+) -> Result<(Vec<Value>, bool), String> {
+    const WANTED: usize = 30;
+    const MAX_REQUESTS: usize = 6;
+    let mut collected: Vec<Value> = Vec::new();
+    let mut cursor = from;
+    for _ in 0..MAX_REQUESTS {
+        let page = match client.chat_history(chat_id, cursor, 50).await {
+            Ok(page) => page,
+            Err(error) => {
+                let (code, _) = describe(&error);
+                tracing::warn!(code, "loading history failed");
+                if collected.is_empty() {
+                    return Err(
+                        "Не удалось загрузить сообщения. Проверьте соединение или прокси."
+                            .to_owned(),
+                    );
+                }
+                return Ok((collected, false));
+            }
+        };
+        // The anchor message itself comes back with a non-zero `from`.
+        let fresh: Vec<Value> = page
+            .into_iter()
+            .filter(|message| message["id"].as_i64() != Some(cursor))
+            .collect();
+        let Some(oldest) = fresh.iter().filter_map(|m| m["id"].as_i64()).min() else {
+            return Ok((collected, true));
+        };
+        cursor = oldest;
+        collected.extend(fresh);
+        if collected.len() >= WANTED {
+            break;
+        }
+    }
+    Ok((collected, false))
+}
+
+/// Looks for chats, contacts and public channels. Results are sent in
+/// stages, so known chats show up at once and the server answers follow.
+fn spawn_search(
+    client: &tdlib::Client,
+    query: String,
+    seq: u64,
+    latest: &Arc<AtomicU64>,
+    done: &mpsc::UnboundedSender<Done>,
+) {
+    let client = client.clone();
+    let latest = Arc::clone(latest);
+    let done = done.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(SEARCH_DELAY).await;
+        let stale = || latest.load(Ordering::SeqCst) != seq;
+        if stale() {
+            return;
+        }
+        let mut ids: Vec<i64> = Vec::new();
+        let report = |ids: &[i64], more: bool| {
+            let _ = done.send(Done::Search {
+                seq,
+                ids: ids.to_vec(),
+                more,
+            });
+        };
+
+        match client.search_chats(&query, 30).await {
+            Ok(found) => merge(&mut ids, found),
+            Err(error) => tracing::debug!(code = describe(&error).0, "chat search failed"),
+        }
+        report(&ids, true);
+
+        match client.search_contacts(&query, 20).await {
+            Ok(users) => {
+                for user_id in users {
+                    if stale() {
+                        return;
+                    }
+                    match client.private_chat(user_id).await {
+                        Ok(chat_id) => merge(&mut ids, vec![chat_id]),
+                        Err(error) => {
+                            tracing::debug!(code = describe(&error).0, "private chat failed");
+                        }
+                    }
+                }
+            }
+            Err(error) => tracing::debug!(code = describe(&error).0, "contact search failed"),
+        }
+        report(&ids, true);
+
+        let public = query.trim_start_matches('@');
+        if public.chars().count() >= PUBLIC_SEARCH_MIN_CHARS && !stale() {
+            match client.search_public_chats(public).await {
+                Ok(found) => merge(&mut ids, found),
+                Err(error) => {
+                    tracing::debug!(code = describe(&error).0, "public search failed");
+                }
+            }
+        }
+        report(&ids, false);
+    });
+}
+
+fn merge(ids: &mut Vec<i64>, found: Vec<i64>) {
+    for id in found {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+}
+
+enum ProxyAction {
+    Refresh,
+    Add(Value),
+    AddLink(String),
+    Enable(i32),
+    Disable,
+    Remove(i32),
+}
+
+fn spawn_proxy(client: &tdlib::Client, action: ProxyAction, done: &mpsc::UnboundedSender<Done>) {
+    let client = client.clone();
+    let done = done.clone();
+    tokio::spawn(async move {
+        let outcome = match action {
+            ProxyAction::Refresh => Ok(()),
+            ProxyAction::Add(proxy) => client.add_proxy(proxy).await,
+            ProxyAction::AddLink(link) => match client.proxy_from_link(&link).await {
+                Ok(proxy) => client.add_proxy(proxy).await,
+                Err(error) => Err(error),
+            },
+            ProxyAction::Enable(id) => client.enable_proxy(id).await,
+            ProxyAction::Disable => client.disable_proxy().await,
+            ProxyAction::Remove(id) => client.remove_proxy(id).await,
+        };
+        let result = match outcome {
+            Ok(()) => client.proxies().await.map(|reply| proxy_rows(&reply)),
+            Err(error) => Err(error),
+        };
+        let result = result.map_err(|error| {
+            let (code, _) = describe(&error);
+            tracing::warn!(code, "proxy request failed");
+            match error {
+                tdlib::Error::Unexpected { .. } => {
+                    "Не удалось разобрать ссылку: это не ссылка на поддерживаемый прокси."
+                        .to_owned()
+                }
+                tdlib::Error::Td { code: 404, .. } => "Это не ссылка Telegram.".to_owned(),
+                _ => "Не удалось выполнить действие с прокси.".to_owned(),
+            }
+        });
+        let _ = done.send(Done::Proxies(result));
     });
 }
 

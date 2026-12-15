@@ -115,6 +115,36 @@ fn expect_ok(reply: &Value) -> Result<(), Error> {
     }
 }
 
+fn expect_type(reply: &Value, expected: &'static str) -> Result<(), Error> {
+    if reply["@type"].as_str() == Some(expected) {
+        Ok(())
+    } else {
+        Err(Error::Unexpected { expected })
+    }
+}
+
+fn messages_of(reply: Value) -> Result<Vec<Value>, Error> {
+    expect_type(&reply, "messages")?;
+    // TDLib may put `null` in the list for messages it could not load.
+    Ok(reply["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message.is_object())
+        .cloned()
+        .collect())
+}
+
+fn chat_ids_of(reply: &Value) -> Result<Vec<i64>, Error> {
+    expect_type(reply, "chats")?;
+    Ok(reply["chat_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .collect())
+}
+
 /// Values for `setTdlibParameters` (TDLib 1.8.70).
 #[derive(Debug, Clone, Copy)]
 pub struct Parameters<'a> {
@@ -278,6 +308,173 @@ impl Client {
         }))
         .await
         .map(|_| ())
+    }
+
+    /// Tells TDLib that the chat is on screen (`openChat`).
+    pub async fn open_chat(&self, chat_id: i64) -> Result<(), Error> {
+        let reply = self
+            .request(json!({ "@type": "openChat", "chat_id": chat_id }))
+            .await?;
+        expect_ok(&reply)
+    }
+
+    pub async fn close_chat(&self, chat_id: i64) -> Result<(), Error> {
+        let reply = self
+            .request(json!({ "@type": "closeChat", "chat_id": chat_id }))
+            .await?;
+        expect_ok(&reply)
+    }
+
+    /// One page of history, newest first (`getChatHistory`). TDLib may
+    /// return fewer messages than `limit`; an empty list means the end.
+    pub async fn chat_history(
+        &self,
+        chat_id: i64,
+        from_message_id: i64,
+        limit: i32,
+    ) -> Result<Vec<Value>, Error> {
+        let reply = self
+            .request(json!({
+                "@type": "getChatHistory",
+                "chat_id": chat_id,
+                "from_message_id": from_message_id,
+                "offset": 0,
+                "limit": limit,
+                "only_local": false,
+            }))
+            .await?;
+        messages_of(reply)
+    }
+
+    /// Sends a plain text message (`sendMessage`). The message itself comes
+    /// back as updates.
+    pub async fn send_text(&self, chat_id: i64, text: &str) -> Result<(), Error> {
+        let reply = self
+            .request(json!({
+                "@type": "sendMessage",
+                "chat_id": chat_id,
+                "input_message_content": {
+                    "@type": "inputMessageText",
+                    "text": { "@type": "formattedText", "text": text },
+                },
+            }))
+            .await?;
+        expect_type(&reply, "message")
+    }
+
+    /// Marks messages as read (`viewMessages`).
+    pub async fn view_messages(&self, chat_id: i64, message_ids: &[i64]) -> Result<(), Error> {
+        let reply = self
+            .request(json!({
+                "@type": "viewMessages",
+                "chat_id": chat_id,
+                "message_ids": message_ids,
+                "source": { "@type": "messageSourceChatHistory" },
+                "force_read": false,
+            }))
+            .await?;
+        expect_ok(&reply)
+    }
+
+    /// Known chats matching the query; works offline (`searchChats`).
+    pub async fn search_chats(&self, query: &str, limit: i32) -> Result<Vec<i64>, Error> {
+        let reply = self
+            .request(json!({ "@type": "searchChats", "query": query, "limit": limit }))
+            .await?;
+        chat_ids_of(&reply)
+    }
+
+    /// Public chats and channels by name or `@username` (`searchPublicChats`).
+    pub async fn search_public_chats(&self, query: &str) -> Result<Vec<i64>, Error> {
+        let reply = self
+            .request(json!({ "@type": "searchPublicChats", "query": query }))
+            .await?;
+        chat_ids_of(&reply)
+    }
+
+    /// Ids of contacts matching the query (`searchContacts`).
+    pub async fn search_contacts(&self, query: &str, limit: i32) -> Result<Vec<i64>, Error> {
+        let reply = self
+            .request(json!({ "@type": "searchContacts", "query": query, "limit": limit }))
+            .await?;
+        expect_type(&reply, "users")?;
+        Ok(reply["user_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .collect())
+    }
+
+    /// The private chat with a user (`createPrivateChat`); returns its id.
+    pub async fn private_chat(&self, user_id: i64) -> Result<i64, Error> {
+        let reply = self
+            .request(json!({
+                "@type": "createPrivateChat",
+                "user_id": user_id,
+                "force": false,
+            }))
+            .await?;
+        reply["id"]
+            .as_i64()
+            .ok_or(Error::Unexpected { expected: "chat" })
+    }
+
+    /// The `proxy` object of a proxy link (`getInternalLinkType`).
+    pub async fn proxy_from_link(&self, link: &str) -> Result<Value, Error> {
+        let reply = self
+            .request(json!({ "@type": "getInternalLinkType", "link": link }))
+            .await?;
+        if reply["@type"].as_str() != Some("internalLinkTypeProxy") {
+            return Err(Error::Unexpected {
+                expected: "internalLinkTypeProxy",
+            });
+        }
+        match reply.get("proxy") {
+            Some(proxy) if proxy.is_object() => Ok(proxy.clone()),
+            _ => Err(Error::Unexpected {
+                expected: "a supported proxy",
+            }),
+        }
+    }
+
+    /// Adds a proxy and switches to it (`addProxy`).
+    pub async fn add_proxy(&self, proxy: Value) -> Result<(), Error> {
+        let reply = self
+            .request(json!({
+                "@type": "addProxy",
+                "proxy": proxy,
+                "enable": true,
+                "comment": "",
+            }))
+            .await?;
+        expect_type(&reply, "addedProxy")
+    }
+
+    pub async fn enable_proxy(&self, proxy_id: i32) -> Result<(), Error> {
+        let reply = self
+            .request(json!({ "@type": "enableProxy", "proxy_id": proxy_id }))
+            .await?;
+        expect_ok(&reply)
+    }
+
+    pub async fn disable_proxy(&self) -> Result<(), Error> {
+        let reply = self.request(json!({ "@type": "disableProxy" })).await?;
+        expect_ok(&reply)
+    }
+
+    pub async fn remove_proxy(&self, proxy_id: i32) -> Result<(), Error> {
+        let reply = self
+            .request(json!({ "@type": "removeProxy", "proxy_id": proxy_id }))
+            .await?;
+        expect_ok(&reply)
+    }
+
+    /// The saved proxies (`getProxies`), as the raw `addedProxies` object.
+    pub async fn proxies(&self) -> Result<Value, Error> {
+        let reply = self.request(json!({ "@type": "getProxies" })).await?;
+        expect_type(&reply, "addedProxies")?;
+        Ok(reply)
     }
 }
 

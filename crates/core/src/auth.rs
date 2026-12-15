@@ -173,6 +173,53 @@ pub enum Command {
     SelectTab(usize),
     /// Chat list: try loading the selected list again.
     RetryChats,
+    /// Chat list: open the chat shown in this row.
+    OpenRow(usize),
+    /// Leave the open chat.
+    CloseChat,
+    /// Load earlier messages of the open chat.
+    LoadOlder,
+    /// Send a text message to the open chat.
+    SendMessage(String),
+    /// Search chats, contacts and channels; an empty query ends the search.
+    Search(String),
+    /// Proxy screen: read the list again.
+    RefreshProxies,
+    /// Add a proxy from the form. An empty secret means SOCKS5.
+    AddProxy {
+        server: String,
+        port: String,
+        secret: String,
+        login: String,
+        password: String,
+    },
+    /// Add a proxy from a `tg://proxy`, `tg://socks` or `t.me` link.
+    AddProxyLink(String),
+    EnableProxy(i32),
+    DisableProxy,
+    RemoveProxy(i32),
+}
+
+impl Command {
+    /// True for commands that the login state machine does not handle.
+    pub fn is_app_level(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectTab(_)
+                | Self::RetryChats
+                | Self::OpenRow(_)
+                | Self::CloseChat
+                | Self::LoadOlder
+                | Self::SendMessage(_)
+                | Self::Search(_)
+                | Self::RefreshProxies
+                | Self::AddProxy { .. }
+                | Self::AddProxyLink(_)
+                | Self::EnableProxy(_)
+                | Self::DisableProxy
+                | Self::RemoveProxy(_)
+        )
+    }
 }
 
 impl fmt::Debug for Command {
@@ -187,6 +234,17 @@ impl fmt::Debug for Command {
             Self::CooldownElapsed => "CooldownElapsed",
             Self::SelectTab(_) => "SelectTab",
             Self::RetryChats => "RetryChats",
+            Self::OpenRow(_) => "OpenRow",
+            Self::CloseChat => "CloseChat",
+            Self::LoadOlder => "LoadOlder",
+            Self::SendMessage(_) => "SendMessage",
+            Self::Search(_) => "Search",
+            Self::RefreshProxies => "RefreshProxies",
+            Self::AddProxy { .. } => "AddProxy",
+            Self::AddProxyLink(_) => "AddProxyLink",
+            Self::EnableProxy(_) => "EnableProxy",
+            Self::DisableProxy => "DisableProxy",
+            Self::RemoveProxy(_) => "RemoveProxy",
         })
     }
 }
@@ -288,7 +346,7 @@ impl Auth {
     pub fn on_command(&mut self, command: Command) -> Vec<Effect> {
         match command {
             // Handled by the chat list, not by the login flow.
-            Command::SelectTab(_) | Command::RetryChats => Vec::new(),
+            command if command.is_app_level() => Vec::new(),
             Command::CooldownElapsed => {
                 self.cooldown = false;
                 self.error = None;

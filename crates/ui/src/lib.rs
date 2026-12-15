@@ -1,12 +1,12 @@
 //! Slint markup and view models. Never calls TDLib.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
 use slint::{Image, ModelRc, SharedString, VecModel};
-use tg_core::{ChatsView, Command, ListStatus, Screen, Step};
+use tg_core::{ChatsView, Command, ListStatus, MessagesView, ProxyRow, Screen, Step};
 
 slint::include_modules!();
 
@@ -42,8 +42,40 @@ pub fn main_window(
     window.on_select_tab(move |index| {
         handler(Command::SelectTab(usize::try_from(index).unwrap_or(0)));
     });
-    let handler = send;
+    let handler = Rc::clone(&send);
     window.on_retry_chats(move || handler(Command::RetryChats));
+    let handler = Rc::clone(&send);
+    window.on_open_chat(move |index| {
+        handler(Command::OpenRow(usize::try_from(index).unwrap_or(0)));
+    });
+    let handler = Rc::clone(&send);
+    window.on_close_chat(move || handler(Command::CloseChat));
+    let handler = Rc::clone(&send);
+    window.on_load_older(move || handler(Command::LoadOlder));
+    let handler = Rc::clone(&send);
+    window.on_send_message(move |text| handler(Command::SendMessage(text.to_string())));
+    let handler = Rc::clone(&send);
+    window.on_search_changed(move |text| handler(Command::Search(text.to_string())));
+    let handler = Rc::clone(&send);
+    window.on_proxy_refresh(move || handler(Command::RefreshProxies));
+    let handler = Rc::clone(&send);
+    window.on_add_proxy(move |server, port, secret, login, password| {
+        handler(Command::AddProxy {
+            server: server.to_string(),
+            port: port.to_string(),
+            secret: secret.to_string(),
+            login: login.to_string(),
+            password: password.to_string(),
+        });
+    });
+    let handler = Rc::clone(&send);
+    window.on_add_proxy_link(move |link| handler(Command::AddProxyLink(link.to_string())));
+    let handler = Rc::clone(&send);
+    window.on_enable_proxy(move |id| handler(Command::EnableProxy(id)));
+    let handler = Rc::clone(&send);
+    window.on_disable_proxy(move || handler(Command::DisableProxy));
+    let handler = send;
+    window.on_remove_proxy(move |id| handler(Command::RemoveProxy(id)));
 
     Ok(window)
 }
@@ -143,11 +175,160 @@ pub fn apply_chats(window: &MainWindow, view: &ChatsView) {
     window.set_list_status(SharedString::from(status));
     window.set_list_error(error.into());
     window.set_offline(view.offline.as_deref().unwrap_or_default().into());
+    window.set_searching(view.searching);
+}
+
+/// What the conversation looked like at the last redraw.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Shown {
+    chat_id: i64,
+    first: i64,
+    last: i64,
+    len: usize,
+}
+
+/// How the scroll position must change after a redraw (see `MessageList`).
+#[derive(Debug, PartialEq, Eq)]
+enum Scroll {
+    Keep,
+    Bottom,
+    HoldPosition,
+}
+
+fn scroll_after(before: Shown, now: Shown, at_bottom: bool, last_is_ours: bool) -> Scroll {
+    if before.chat_id != now.chat_id || before.len == 0 {
+        Scroll::Bottom
+    } else if now.first != before.first && now.last == before.last {
+        Scroll::HoldPosition
+    } else if (now.last != before.last || now.len != before.len) && (at_bottom || last_is_ours) {
+        Scroll::Bottom
+    } else {
+        Scroll::Keep
+    }
+}
+
+thread_local! {
+    static SHOWN: Cell<Shown> = Cell::new(Shown::default());
+}
+
+/// Shows the open conversation, or hides it for `None`. UI thread only.
+pub fn apply_messages(window: &MainWindow, view: Option<&MessagesView>) {
+    let Some(view) = view else {
+        SHOWN.with(|shown| shown.set(Shown::default()));
+        window.set_chat_open(false);
+        window.set_messages(ModelRc::new(VecModel::<MessageItem>::default()));
+        return;
+    };
+    let now = Shown {
+        chat_id: view.chat_id,
+        first: view.rows.first().map_or(0, |row| row.id),
+        last: view.rows.last().map_or(0, |row| row.id),
+        len: view.rows.len(),
+    };
+    let before = SHOWN.with(Cell::get);
+    let last_is_ours = view.rows.last().is_some_and(|row| row.outgoing);
+    let mode = match scroll_after(before, now, window.get_at_bottom(), last_is_ours) {
+        Scroll::Keep => 0,
+        Scroll::Bottom => 1,
+        Scroll::HoldPosition => 2,
+    };
+    SHOWN.with(|shown| shown.set(now));
+    let rows: Vec<MessageItem> = view
+        .rows
+        .iter()
+        .map(|row| MessageItem {
+            sender: row.sender.as_str().into(),
+            text: row.text.as_str().into(),
+            time: row.time.as_str().into(),
+            outgoing: row.outgoing,
+            status: row.status.as_str().into(),
+            failed: row.failed,
+            chars: i32::try_from(row.longest_line).unwrap_or(80),
+        })
+        .collect();
+    window.set_chat_title(view.title.as_str().into());
+    window.set_can_load_older(view.can_load_older);
+    window.set_chat_loading(view.loading);
+    window.set_chat_error(view.error.as_str().into());
+    window.set_can_send(view.can_send);
+    window.set_scroll_mode(mode);
+    window.set_messages(ModelRc::new(VecModel::from(rows)));
+    window.set_chat_open(true);
+}
+
+/// Tells the input line that its text was accepted and can be cleared.
+pub fn message_accepted(window: &MainWindow) {
+    window.set_send_ok(window.get_send_ok().wrapping_add(1));
+}
+
+/// Shows the proxy list, or the reason it could not be read. UI thread only.
+pub fn apply_proxies(window: &MainWindow, result: &Result<Vec<ProxyRow>, String>) {
+    match result {
+        Ok(rows) => {
+            let items: Vec<ProxyItem> = rows
+                .iter()
+                .map(|row| ProxyItem {
+                    id: row.id,
+                    title: row.title.as_str().into(),
+                    kind: row.kind.as_str().into(),
+                    enabled: row.enabled,
+                })
+                .collect();
+            window.set_proxies(ModelRc::new(VecModel::from(items)));
+            window.set_proxy_error("".into());
+        }
+        Err(message) => window.set_proxy_error(message.as_str().into()),
+    }
+    window.set_proxy_busy(false);
+}
+
+/// Marks the proxy screen as working; the answer comes through `apply_proxies`.
+pub fn proxy_busy(window: &MainWindow) {
+    window.set_proxy_busy(true);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::initials;
+    use super::{Scroll, Shown, initials, scroll_after};
+
+    fn shown(chat_id: i64, first: i64, last: i64, len: usize) -> Shown {
+        Shown {
+            chat_id,
+            first,
+            last,
+            len,
+        }
+    }
+
+    #[test]
+    fn scrolling_rules() {
+        let base = shown(1, 10, 20, 5);
+        assert_eq!(
+            scroll_after(Shown::default(), base, false, false),
+            Scroll::Bottom
+        );
+        assert_eq!(
+            scroll_after(base, shown(2, 10, 20, 5), false, false),
+            Scroll::Bottom
+        );
+        assert_eq!(
+            scroll_after(base, shown(1, 1, 20, 9), false, false),
+            Scroll::HoldPosition
+        );
+        assert_eq!(
+            scroll_after(base, shown(1, 10, 30, 6), true, false),
+            Scroll::Bottom
+        );
+        assert_eq!(
+            scroll_after(base, shown(1, 10, 30, 6), false, true),
+            Scroll::Bottom
+        );
+        assert_eq!(
+            scroll_after(base, shown(1, 10, 30, 6), false, false),
+            Scroll::Keep
+        );
+        assert_eq!(scroll_after(base, base, true, false), Scroll::Keep);
+    }
 
     #[test]
     fn initials_of_titles() {

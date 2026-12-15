@@ -54,6 +54,8 @@ pub struct ChatsView {
     pub status: ListStatus,
     /// Text for the connection banner; `None` when connected.
     pub offline: Option<String>,
+    /// The rows are search results, not the chat list.
+    pub searching: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -69,8 +71,17 @@ struct Last {
     preview: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatKind {
+    Private,
+    Group,
+    Channel,
+}
+
 #[derive(Debug, Clone)]
 struct Chat {
+    kind: ChatKind,
+    read_outbox: i64,
     title: String,
     photo: Option<Photo>,
     last: Option<Last>,
@@ -91,6 +102,15 @@ pub struct ChatStore {
     loaded: HashSet<ListKey>,
     failed: HashMap<ListKey, String>,
     offline: Option<&'static str>,
+    users: HashMap<i64, String>,
+    search: Option<Search>,
+}
+
+#[derive(Debug)]
+struct Search {
+    seq: u64,
+    ids: Vec<i64>,
+    loading: bool,
 }
 
 impl Default for ChatStore {
@@ -110,6 +130,8 @@ impl ChatStore {
             loaded: HashSet::new(),
             failed: HashMap::new(),
             offline: None,
+            users: HashMap::new(),
+            search: None,
         }
     }
 
@@ -140,6 +162,10 @@ impl ChatStore {
             "updateChatNotificationSettings" => self.with_chat(update, |chat| {
                 chat.muted = is_muted(&update["notification_settings"]);
             }),
+            "updateChatReadOutbox" => self.with_chat(update, |chat| {
+                chat.read_outbox = update["last_read_outbox_message_id"].as_i64().unwrap_or(0);
+            }),
+            "updateUser" => self.set_user(&update["user"]),
             "updateChatFolders" => self.set_folders(update),
             "updateFile" => self.set_file(&update["file"]),
             "updateConnectionState" => {
@@ -173,6 +199,8 @@ impl ChatStore {
             return false;
         };
         let chat = Chat {
+            kind: chat_kind(&chat["type"]),
+            read_outbox: chat["last_read_outbox_message_id"].as_i64().unwrap_or(0),
             title: text(&chat["title"]),
             photo: Photo::from_json(&chat["photo"], None),
             last: Last::from_json(&chat["last_message"]),
@@ -183,6 +211,74 @@ impl ChatStore {
         };
         self.chats.insert(id, chat);
         true
+    }
+
+    fn set_user(&mut self, user: &Value) -> bool {
+        let Some(id) = user["id"].as_i64() else {
+            return false;
+        };
+        let name = format!(
+            "{} {}",
+            user["first_name"].as_str().unwrap_or_default(),
+            user["last_name"].as_str().unwrap_or_default()
+        );
+        let name = name.trim();
+        let name = if name.is_empty() {
+            "Пользователь"
+        } else {
+            name
+        };
+        self.users.insert(id, name.to_owned());
+        true
+    }
+
+    /// Name of a user seen in an update.
+    pub fn user_name(&self, user_id: i64) -> Option<&str> {
+        self.users.get(&user_id).map(String::as_str)
+    }
+
+    pub fn title_of(&self, chat_id: i64) -> Option<&str> {
+        self.chats.get(&chat_id).map(|chat| chat.title.as_str())
+    }
+
+    pub fn kind_of(&self, chat_id: i64) -> Option<ChatKind> {
+        self.chats.get(&chat_id).map(|chat| chat.kind)
+    }
+
+    /// Id of the last of our messages that the other side has read.
+    pub fn read_outbox_of(&self, chat_id: i64) -> i64 {
+        self.chats.get(&chat_id).map_or(0, |chat| chat.read_outbox)
+    }
+
+    /// Starts or updates a search; an empty query ends it. `seq` tells results apart.
+    pub fn set_query(&mut self, query: &str, seq: u64) {
+        if query.trim().is_empty() {
+            self.search = None;
+            return;
+        }
+        let ids = self.search.take().map(|s| s.ids).unwrap_or_default();
+        self.search = Some(Search {
+            seq,
+            ids,
+            loading: true,
+        });
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    /// Stores found chat ids if they belong to the latest query. `more` is
+    /// true while other searches for the same query are still running.
+    pub fn finish_search(&mut self, seq: u64, ids: Vec<i64>, more: bool) -> bool {
+        match &mut self.search {
+            Some(search) if search.seq == seq => {
+                search.ids = ids;
+                search.loading = more;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn set_folders(&mut self, update: &Value) -> bool {
@@ -286,6 +382,19 @@ impl ChatStore {
         self.failed.remove(&self.selected);
     }
 
+    /// Chats on screen: search results, or the selected list.
+    fn visible_ids(&self) -> Vec<i64> {
+        match &self.search {
+            Some(search) => search
+                .ids
+                .iter()
+                .copied()
+                .filter(|id| self.chats.contains_key(id))
+                .collect(),
+            None => self.sorted_ids(),
+        }
+    }
+
     fn sorted_ids(&self) -> Vec<i64> {
         let mut found: Vec<(i64, i64)> = self
             .chats
@@ -303,7 +412,7 @@ impl ChatStore {
     /// Every file is returned once.
     pub fn take_downloads(&mut self, limit: usize) -> Vec<i32> {
         let mut wanted = Vec::new();
-        for id in self.sorted_ids().into_iter().take(limit) {
+        for id in self.visible_ids().into_iter().take(limit) {
             let Some(photo) = self.chats.get_mut(&id).and_then(|chat| chat.photo.as_mut()) else {
                 continue;
             };
@@ -315,41 +424,55 @@ impl ChatStore {
         wanted
     }
 
+    fn row(&self, id: i64, now: i64, utc_offset: i32) -> Option<ChatRow> {
+        let chat = self.chats.get(&id)?;
+        let pinned = self.search.is_none()
+            && chat
+                .positions
+                .get(&self.selected)
+                .is_some_and(|(_, pinned)| *pinned);
+        let unread = match (chat.unread, chat.marked_unread) {
+            (count, _) if count > 0 => u32::try_from(count).unwrap_or(u32::MAX),
+            (_, true) => 1,
+            _ => 0,
+        };
+        Some(ChatRow {
+            id,
+            title: chat.title.clone(),
+            preview: chat
+                .last
+                .as_ref()
+                .map(|l| l.preview.clone())
+                .unwrap_or_default(),
+            time: chat
+                .last
+                .as_ref()
+                .map(|l| time_text(l.date, now, utc_offset))
+                .unwrap_or_default(),
+            unread,
+            pinned,
+            muted: chat.muted,
+            avatar_path: chat.photo.as_ref().and_then(|p| p.path.clone()),
+        })
+    }
+
     /// What to draw. `utc_offset` is the phone's offset from UTC in seconds.
     pub fn view(&self, now: i64, utc_offset: i32) -> ChatsView {
         let rows: Vec<ChatRow> = self
-            .sorted_ids()
+            .visible_ids()
             .into_iter()
-            .filter_map(|id| {
-                let chat = self.chats.get(&id)?;
-                let (_, pinned) = chat.positions.get(&self.selected)?;
-                let unread = match (chat.unread, chat.marked_unread) {
-                    (count, _) if count > 0 => u32::try_from(count).unwrap_or(u32::MAX),
-                    (_, true) => 1,
-                    _ => 0,
-                };
-                Some(ChatRow {
-                    id,
-                    title: chat.title.clone(),
-                    preview: chat
-                        .last
-                        .as_ref()
-                        .map(|l| l.preview.clone())
-                        .unwrap_or_default(),
-                    time: chat
-                        .last
-                        .as_ref()
-                        .map(|l| time_text(l.date, now, utc_offset))
-                        .unwrap_or_default(),
-                    unread,
-                    pinned: *pinned,
-                    muted: chat.muted,
-                    avatar_path: chat.photo.as_ref().and_then(|p| p.path.clone()),
-                })
-            })
+            .filter_map(|id| self.row(id, now, utc_offset))
             .collect();
 
-        let status = if let Some(message) = self.failed.get(&self.selected) {
+        let status = if let Some(search) = &self.search {
+            if !rows.is_empty() {
+                ListStatus::Ready
+            } else if search.loading {
+                ListStatus::Loading
+            } else {
+                ListStatus::Empty
+            }
+        } else if let Some(message) = self.failed.get(&self.selected) {
             ListStatus::Failed(message.clone())
         } else if !rows.is_empty() {
             ListStatus::Ready
@@ -358,18 +481,23 @@ impl ChatStore {
         } else {
             ListStatus::Loading
         };
-        ChatsView {
-            tabs: self
-                .tab_keys()
+        let tabs = if self.search.is_some() {
+            Vec::new()
+        } else {
+            self.tab_keys()
                 .into_iter()
                 .map(|(key, name)| TabView {
                     name,
                     selected: key == self.selected,
                 })
-                .collect(),
+                .collect()
+        };
+        ChatsView {
+            tabs,
             rows,
             status,
             offline: self.offline.map(str::to_owned),
+            searching: self.search.is_some(),
         }
     }
 }
@@ -459,6 +587,15 @@ fn is_muted(settings: &Value) -> bool {
         && settings["mute_for"].as_i64().unwrap_or(0) > 0
 }
 
+fn chat_kind(kind: &Value) -> ChatKind {
+    match kind["@type"].as_str().unwrap_or_default() {
+        "chatTypeBasicGroup" => ChatKind::Group,
+        "chatTypeSupergroup" if kind["is_channel"].as_bool().unwrap_or(false) => ChatKind::Channel,
+        "chatTypeSupergroup" => ChatKind::Group,
+        _ => ChatKind::Private,
+    }
+}
+
 fn one_line(text: &str) -> String {
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.chars().count() > PREVIEW_CHARS {
@@ -471,7 +608,25 @@ fn one_line(text: &str) -> String {
 
 /// A short line for the chat list, from `MessageContent`.
 pub fn preview_text(content: &Value, outgoing: bool) -> String {
-    let caption = one_line(content["caption"]["text"].as_str().unwrap_or_default());
+    let body = content_text(content, false);
+    if outgoing && !body.is_empty() {
+        format!("Вы: {body}")
+    } else {
+        body
+    }
+}
+
+/// Text of a message: the text itself, or a label with the caption for media.
+/// With `full` the line breaks and the length are kept (for the conversation).
+pub fn content_text(content: &Value, full: bool) -> String {
+    let squash = |text: &str| {
+        if full {
+            text.trim().to_owned()
+        } else {
+            one_line(text)
+        }
+    };
+    let caption = squash(content["caption"]["text"].as_str().unwrap_or_default());
     let labeled = |name: &str| {
         if caption.is_empty() {
             name.to_owned()
@@ -479,9 +634,9 @@ pub fn preview_text(content: &Value, outgoing: bool) -> String {
             format!("{name}: {caption}")
         }
     };
-    let body = match content["@type"].as_str().unwrap_or_default() {
+    match content["@type"].as_str().unwrap_or_default() {
         "" => String::new(),
-        "messageText" => one_line(content["text"]["text"].as_str().unwrap_or_default()),
+        "messageText" => squash(content["text"]["text"].as_str().unwrap_or_default()),
         "messagePhoto" => labeled("Фото"),
         "messageVideo" => labeled("Видео"),
         "messageDocument" => labeled("Документ"),
@@ -497,11 +652,26 @@ pub fn preview_text(content: &Value, outgoing: bool) -> String {
         "messagePinMessage" => "Закреплено сообщение".to_owned(),
         "messageChatAddMembers" | "messageChatJoinByLink" => "Новые участники".to_owned(),
         _ => "Сообщение".to_owned(),
-    };
-    if outgoing && !body.is_empty() {
-        format!("Вы: {body}")
+    }
+}
+
+/// Time of a message in a conversation: the clock, with the date if not today.
+pub fn message_time_text(date: i64, now: i64, utc_offset: i32) -> String {
+    if date <= 0 {
+        return String::new();
+    }
+    let offset = i64::from(utc_offset);
+    let seconds = (date + offset).rem_euclid(86_400);
+    let clock = format!("{:02}:{:02}", seconds / 3600, seconds % 3600 / 60);
+    if (date + offset).div_euclid(86_400) == (now + offset).div_euclid(86_400) {
+        return clock;
+    }
+    let (year, month, day) = civil_from_days((date + offset).div_euclid(86_400));
+    let (this_year, _, _) = civil_from_days((now + offset).div_euclid(86_400));
+    if year == this_year {
+        format!("{day:02}.{month:02} {clock}")
     } else {
-        body
+        format!("{day:02}.{month:02}.{year} {clock}")
     }
 }
 
@@ -788,6 +958,69 @@ mod tests {
         assert_eq!(time_text(1_772_452_800, NOW, SAMARA), "02.03");
         assert_eq!(time_text(1_767_182_400, NOW, SAMARA), "31.12.2025");
         assert_eq!(time_text(0, NOW, SAMARA), "");
+    }
+
+    #[test]
+    fn full_text_keeps_line_breaks() {
+        let text = json!({"@type": "messageText", "text": {"text": "раз\nдва"}});
+        assert_eq!(content_text(&text, true), "раз\nдва");
+        assert_eq!(content_text(&text, false), "раз два");
+        let long = json!({"@type": "messageText", "text": {"text": "я".repeat(300)}});
+        assert_eq!(content_text(&long, true).chars().count(), 300);
+    }
+
+    #[test]
+    fn message_times() {
+        assert_eq!(message_time_text(1_797_226_200, NOW, SAMARA), "09:30");
+        assert_eq!(message_time_text(1_797_156_000, NOW, SAMARA), "13.12 14:00");
+        assert_eq!(
+            message_time_text(1_767_182_400, NOW, SAMARA),
+            "31.12.2025 16:00"
+        );
+    }
+
+    #[test]
+    fn search_replaces_the_list_and_ignores_stale_results() {
+        let mut store = ChatStore::new();
+        store.apply(&new_chat(1, "Alpha", "100"));
+        store.apply(&new_chat(2, "Beta", "200"));
+        store.apply(&json!({"@type": "updateNewChat", "chat": {"id": 3, "title": "Канал", "type": {"@type": "chatTypeSupergroup", "is_channel": true}}}));
+
+        store.set_query("al", 1);
+        let view = store.view(NOW, 0);
+        assert!(view.searching && view.tabs.is_empty());
+        assert_eq!(view.status, ListStatus::Loading);
+
+        store.set_query("alp", 2);
+        assert!(!store.finish_search(1, vec![1], false), "stale answer");
+        assert!(store.finish_search(2, vec![1, 3, 99], false));
+        let view = store.view(NOW, 0);
+        let titles: Vec<_> = view.rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["Alpha", "Канал"], "unknown ids are skipped");
+        assert_eq!(store.kind_of(3), Some(ChatKind::Channel));
+
+        store.set_query("zzz", 3);
+        store.finish_search(3, vec![], false);
+        assert_eq!(store.view(NOW, 0).status, ListStatus::Empty);
+
+        store.set_query("  ", 4);
+        assert!(!store.is_searching());
+        assert_eq!(titles(&store), ["Beta", "Alpha"]);
+    }
+
+    #[test]
+    fn user_names_and_read_outbox() {
+        let mut store = ChatStore::new();
+        store.apply(&json!({"@type": "updateUser", "user": {"id": 5, "first_name": "Иван", "last_name": "Петров"}}));
+        assert_eq!(store.user_name(5), Some("Иван Петров"));
+        store.apply(
+            &json!({"@type": "updateUser", "user": {"id": 6, "first_name": "", "last_name": ""}}),
+        );
+        assert_eq!(store.user_name(6), Some("Пользователь"));
+        store.apply(&new_chat(1, "A", "1"));
+        store.apply(&json!({"@type": "updateChatReadOutbox", "chat_id": 1, "last_read_outbox_message_id": 77}));
+        assert_eq!(store.read_outbox_of(1), 77);
+        assert_eq!(store.read_outbox_of(404), 0);
     }
 
     #[test]

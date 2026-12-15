@@ -4,6 +4,8 @@
 mod auth;
 mod chats;
 mod encoding;
+mod messages;
+mod proxy;
 mod wire;
 
 pub use auth::{
@@ -11,7 +13,9 @@ pub use auth::{
     normalize_phone,
 };
 pub use chats::{
-    ChatRow, ChatStore, ChatsView, ListKey, ListStatus, TabView, parse_utc_offset, preview_text,
-    time_text,
+    ChatKind, ChatRow, ChatStore, ChatsView, ListKey, ListStatus, TabView, content_text,
+    message_time_text, parse_utc_offset, preview_text, time_text,
 };
 pub use encoding::base64_encode;
+pub use messages::{MessageRow, MessageStore, MessagesView, prepare_text};
+pub use proxy::{ProxyRow, ProxySpec, proxy_rows};
