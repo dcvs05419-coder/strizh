@@ -51,7 +51,7 @@ impl ProxySpec {
                 login: login.trim().to_owned(),
                 password: password.to_owned(),
             }
-        } else if secret.len() % 2 == 0 && secret.chars().all(|c| c.is_ascii_hexdigit()) {
+        } else if secret.len().is_multiple_of(2) && secret.chars().all(|c| c.is_ascii_hexdigit()) {
             Kind::Mtproto {
                 secret: secret.to_ascii_lowercase(),
             }
