@@ -40,6 +40,7 @@ export struct ProxyItem {
 // 2 keep the visible messages in place after older ones were added on top.
 component MessageList inherits Flickable {
     in property <[MessageItem]> items;
+    in property <length> full-width;
     in property <bool> can-load;
     in property <bool> loading;
     in-out property <int> scroll-mode;
@@ -47,25 +48,25 @@ component MessageList inherits Flickable {
     callback load-older();
     property <length> last-height: 0px;
 
-    viewport-height: col.preferred-height;
-    viewport-width: root.width;
+    content-height: col.preferred-height;
+    content-width: root.full-width;
 
     flicked => {
-        root.at-bottom = root.viewport-y <= -max(0px, root.viewport-height - root.height) + 40px;
+        root.at-bottom = root.content-y <= -max(0px, root.content-height - root.height) + 40px;
     }
 
-    changed viewport-height => {
+    changed content-height => {
         if (root.scroll-mode == 1) {
-            root.viewport-y = -max(0px, root.viewport-height - root.height);
+            root.content-y = -max(0px, root.content-height - root.height);
         } else if (root.scroll-mode == 2) {
-            root.viewport-y = min(0px, root.viewport-y - (root.viewport-height - root.last-height));
+            root.content-y = min(0px, root.content-y - (root.content-height - root.last-height));
         }
-        root.last-height = root.viewport-height;
-        root.at-bottom = root.viewport-y <= -max(0px, root.viewport-height - root.height) + 40px;
+        root.last-height = root.content-height;
+        root.at-bottom = root.content-y <= -max(0px, root.content-height - root.height) + 40px;
     }
 
     col := VerticalLayout {
-        width: root.width;
+        width: root.full-width;
         alignment: start;
         padding-top: 6px;
         padding-bottom: 6px;
@@ -89,7 +90,7 @@ component MessageList inherits Flickable {
             Rectangle {
                 background: m.outgoing ? #2b6cb0 : Palette.alternate-background;
                 border-radius: 12px;
-                width: min(root.width * 0.8, max(96px, m.chars * 9px + 28px));
+                width: min(root.full-width * 0.8, max(96px, m.chars * 9px + 28px));
                 VerticalLayout {
                     padding: 8px;
                     spacing: 2px;
@@ -609,6 +610,7 @@ export component MainWindow inherits Window {
             MessageList {
                 vertical-stretch: 1;
                 items: root.messages;
+                full-width: root.width;
                 can-load: root.can-load-older;
                 loading: root.chat-loading;
                 scroll-mode <=> root.scroll-mode;
